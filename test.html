@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive 3D Hand-Controlled Particle System</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        #canvas-container {
+            width: 100vw;
+            height: 100vh;
+        }
+        #webcam {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 200px;
+            height: 150px;
+            transform: scaleX(-1); /* Mirror view */
+            border: 2px solid rgba(255,255,255,0.2);
+            border-radius: 8px;
+            background: #111;
+        }
+        #ui-overlay {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            text-shadow: 0 2px 4px rgba(0,0,0,0.8);
+            pointer-events: none;
+        }
+        h1 { margin: 0 0 10px 0; font-size: 24px; letter-spacing: 1px; }
+        .instruction { color: #aaa; margin: 5px 0; font-size: 14px; }
+        .active-shape { color: #00ffcc; font-weight: bold; }
+    </style>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="ui-overlay">
+        <h1>Hand Gesture Particle Matrix</h1>
+        <p class="instruction">👋 Move hand to attract particles.</p>
+        <p class="instruction">👌 Pinch thumb & index to expand/explode system.</p>
+        <p class="instruction">🎹 Press keys [1 - 4] to change shapes:</p>
+        <div id="shape-list" class="instruction">
+            <span id="shape1" class="active-shape">[1] Saturn</span> | 
+            <span id="shape2">[2] Heart</span> | 
+            <span id="shape3">[3] Flower</span> | 
+            <span id="shape4">[4] Fireworks chaos</span>
+        </div>
+    </div>
+
+    <video id="webcam" autoplay playsinline></video>
+    <div id="canvas-container"></div>
+
+    <script>
+        // --- CONSTANTS & GLOBALS ---
+        const PARTICLE_COUNT = 50000;
+        let scene, camera, renderer, particleGeometry, particleMaterial, particleSystem;
+        let currentTargetShape = 0; // 0: Saturn, 1: Heart, 2: Flower, 3: Firework
+        const mixSpeed = 0.05;
+        
+        // Target tracking data from hand
+        let targetX = 0, targetY = 0, targetScale = 1.0, targetColorHue = 0.5;
+        let currentScale = 1.0;
+
+        // --- SHADER DEFINITIONS ---
+        const vertexShader = `
+            uniform float u_time;
+            uniform float u_blend;
+            uniform float u_targetShape;
+            uniform float u_currentShape;
+            uniform float u_scale;
+            uniform vec3 u_handPos;
+            
+            attribute vec3 a_positionSaturn;
+            attribute vec3 a_positionHeart;
+            attribute vec3 a_positionFlower;
+            attribute vec3 a_positionFirework;
+            attribute vec3 a_colorMod;
+
+            varying vec3 vColor;
+            varying float vPinch;
+
+            void main() {
+                // Blend positions between shapes morphing smoothly
+                vec3 pStart = vec3(0.0);
+                vec3 pEnd = vec3(0.0);
+
+                // Determine start shape position
+                if(u_currentShape == 0.0) pStart = a_positionSaturn;
+                else if(u_currentShape == 1.0) pStart = a_positionHeart;
+                else if(u_currentShape == 2.0) pStart = a_positionFlower;
+                else pStart = a_positionFirework;
+
+                // Determine target shape position
+                if(u_targetShape == 0.0) pEnd = a_positionSaturn;
+                else if(u_targetShape == 1.0) pEnd = a_positionHeart;
+                else if(u_targetShape == 2.0) pEnd = a_positionFlower;
+                else pEnd = a_positionFirework;
+
+                // Smooth morph blend
+                vec3 mixedPos = mix(pStart, pEnd, u_blend);
+
+                // Dynamic hand interactions (Pinch expansion and position offset)
+                mixedPos *= u_scale;
+                
+                // Add a subtle organic breathing effect using time
+                mixedPos.x += sin(u_time * 2.0 + mixedPos.z) * 0.1 * (u_scale * 0.5);
+                mixedPos.y += cos(u_time * 1.5 + mixedPos.x) * 0.1 * (u_scale * 0.5);
+
+                // Dynamic tracking transformation
+                vec3 finalPos = mixedPos + u_handPos;
+
+                vec4 mvPosition = modelViewMatrix * vec4(finalPos, 1.0);
+                
+                // Distance based sizing
+                gl_PointSize = (40.0 / -mvPosition.z) * (1.0 + (u_scale * 0.2));
+                gl_Position = projectionMatrix * mvPosition;
+
+                // Pass color modifications to fragment shader
+                vColor = a_colorMod;
+                vPinch = u_scale;
+            }
+        `;
+
+        const fragmentShader = `
+            uniform vec3 u_baseColor;
+            varying vec3 vColor;
+            varying float vPinch;
+
+            void main() {
+                // Make particles perfectly circular instead of squares
+                float distanceToCenter = length(gl_PointCoord - vec2(0.5));
+                if (distanceToCenter > 0.5) discard;
+
+                // Dynamically shift color palette based on gesture state (vPinch)
+                vec3 finalColor = mix(u_baseColor, vColor, sin(vPinch * 0.5));
+                
+                // Soft glow edge effect
+                float intensity = 1.0 - (distanceToCenter * 2.0);
+                gl_FragColor = vec4(finalColor, intensity * 0.8);
+            }
+        `;
+
+        // --- MATH GENERATORS FOR TEMPLATES ---
+        function generateShapes() {
+            const positionsSaturn = new Float32Array(PARTICLE_COUNT * 3);
+            const positionsHeart = new Float32Array(PARTICLE_COUNT * 3);
+            const positionsFlower = new Float32Array(PARTICLE_COUNT * 3);
+            const positionsFirework = new Float32Array(PARTICLE_COUNT * 3);
+            const colorMods = new Float32Array(PARTICLE_COUNT * 3);
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+
+                // Colors Variation
+                colorMods[i3] = Math.random();
+                colorMods[i3+1] = Math.random();
+                colorMods[i3+2] = Math.random();
+
+                // 1. SATURN SHAPE (Sphere Core + Flat Thin Ring)
+                if (i < PARTICLE_COUNT * 0.3) { // Core sphere
+                    const u = Math.random();
+                    const v = Math.random();
+                    const theta = u * 2.0 * Math.PI;
+                    const phi = Math.acos(2.0 * v - 1.0);
+                    const r = Math.cbrt(Math.random()) * 2.0; 
+                    positionsSaturn[i3] = r * Math.sin(phi) * Math.cos(theta);
+                    positionsSaturn[i3+1] = r * Math.sin(phi) * Math.sin(theta);
+                    positionsSaturn[i3+2] = r * Math.cos(phi);
+                } else { // Rings
+                    const rad = 3.5 + Math.random() * 4.0;
+                    const theta = Math.random() * Math.PI * 2;
+                    positionsSaturn[i3] = rad * Math.cos(theta);
+                    positionsSaturn[i3+1] = (Math.random() - 0.5) * 0.2; // slight thickness
+                    positionsSaturn[i3+2] = rad * Math.sin(theta);
+                }
+
+                // 2. HEART SHAPE (Parametric 3D Heart equation)
+                const t = Math.PI * (2 * Math.random() - 1);
+                const phi = Math.PI * (Math.random() - 0.5);
+                // Math equation tweaks scaled for aesthetics
+                positionsHeart[i3] = 0.3 * (16 * Math.pow(Math.sin(t), 3.0));
+                positionsHeart[i3+1] = 0.3 * (13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+                positionsHeart[i3+2] = 4.0 * Math.sin(phi) * (Math.random() * 0.4);
+
+                // 3. FLOWER SHAPE (Rose curve extruded)
+                const thetaFl = Math.random() * Math.PI * 2;
+                const petRadius = 4.0 * Math.sin(5 * thetaFl) + 2.0; // 5 petals
+                const rFl = Math.random() * petRadius;
+                positionsFlower[i3] = rFl * Math.cos(thetaFl);
+                positionsFlower[i3+1] = rFl * Math.sin(thetaFl);
+                positionsFlower[i3+2] = (Math.random() - 0.5) * 2.0;
+
+                // 4. FIREWORKS SHAPE (Chaotic vectors expanding outwards)
+                const thetaFw = Math.random() * Math.PI * 2;
+                const phiFw = Math.acos((Math.random() * 2) - 1);
+                const speed = 4.0 + Math.random() * 8.0;
+                positionsFirework[i3] = speed * Math.sin(phiFw) * Math.cos(thetaFw);
+                positionsFirework[i3+1] = speed * Math.sin(phiFw) * Math.sin(thetaFw);
+                positionsFirework[i3+2] = speed * Math.cos(phiFw);
+            }
+
+            return { positionsSaturn, positionsHeart, positionsFlower, positionsFirework, colorMods };
+        }
+
+        // --- INITIALIZE THREE.JS ---
+        function initThree() {
+            const container = document.getElementById('canvas-container');
+            
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 18;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            // Fetch structural mathematical shapes arrays
+            const shapes = generateShapes();
+
+            particleGeometry = new THREE.BufferGeometry();
+            
+            // Set initial position attribute to Saturn's shape matrix
+            particleGeometry.setAttribute('position', new THREE.BufferAttribute(shapes.positionsSaturn, 3));
+            
+            // Inject structural target buffers into the geometry for custom Shader parsing
+            particleGeometry.setAttribute('a_positionSaturn', new THREE.BufferAttribute(shapes.positionsSaturn, 3));
+            particleGeometry.setAttribute('a_positionHeart', new THREE.BufferAttribute(shapes.positionsHeart, 3));
+            particleGeometry.setAttribute('a_positionFlower', new THREE.BufferAttribute(shapes.positionsFlower, 3));
+            particleGeometry.setAttribute('a_positionFirework', new THREE.BufferAttribute(shapes.positionsFirework, 3));
+            particleGeometry.setAttribute('a_colorMod', new THREE.BufferAttribute(shapes.colorMods, 3));
+
+            // Setup Custom Uniforms for Shaders
+            particleMaterial = new THREE.ShaderMaterial({
+                vertexShader: vertexShader,
+                fragmentShader: fragmentShader,
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+                uniforms: {
+                    u_time: { value: 0.0 },
+                    u_blend: { value: 0.0 },
+                    u_currentShape: { value: 0.0 },
+                    u_targetShape: { value: 0.0 },
+                    u_scale: { value: 1.0 },
+                    u_handPos: { value: new THREE.Vector3(0, 0, 0) },
+                    u_baseColor: { value: new THREE.Color('#00e1ff') }
+                }
+            });
+
+            particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+            scene.add(particleSystem);
+
+            window.addEventListener('resize', onWindowResize);
+            setupKeybinds();
+        }
+
+        // --- KEYBINDS FOR MANUAL SHAPE SWITCH TESTING ---
+        function setupKeybinds() {
+            window.addEventListener('keydown', (e) => {
+                if (['1','2','3','4'].includes(e.key)) {
+                    switchShape(parseInt(e.key) - 1);
+                }
+            });
+        }
+
+        function switchShape(index) {
+            if(index === particleMaterial.uniforms.u_targetShape.value) return;
+            
+            // Cycle current states
+            particleMaterial.uniforms.u_currentShape.value = particleMaterial.uniforms.u_targetShape.value;
+            particleMaterial.uniforms.u_targetShape.value = index;
+            particleMaterial.uniforms.u_blend.value = 0.0;
+            
+            // Update UI
+            document.querySelectorAll('#shape-list span').forEach((el, idx) => {
+                if(idx === index) el.className = 'active-shape';
+                else el.className = '';
+            });
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- MEDIAPIPE HAND TRACKING CONFIGURATION ---
+        function initHandTracking() {
+            const videoElement = document.getElementById('webcam');
+            
+            const hands = new Hands({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+            });
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(onHandResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({ image: videoElement });
+                },
+                width: 640,
+                height: 480
+            });
+            cameraUtils.start();
+        }
+
+        function onHandResults(results) {
+            if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                // Decay position gently back to origin if hand disappears
+                targetX *= 0.9;
+                targetY *= 0.9;
+                targetScale = 1.0;
+                return;
+            }
+
+            const landmarks = results.multiHandLandmarks[0];
+
+            // 1. POSITION DATA MATRIX MAP (Index finger tip tracking)
+            // Normalizing MediaPipe (0 to 1) space to standard WebGL coordinate spaces
+            const indexTip = landmarks[8];
+            targetX = -(indexTip.x - 0.5) * 35; // Invert X for mirrored webcam view
+            targetY = -(indexTip.y - 0.5) * 25;
+
+            // 2. PINCH GESTURE MEASUREMENT (Distance between Thumb Tip [4] & Index Tip [8])
+            const thumbTip = landmarks[4];
+            const distance = Math.sqrt(
+                Math.pow(indexTip.x - thumbTip.x, 2) +
+                Math.pow(indexTip.y - thumbTip.y, 2) +
+                Math.pow(indexTip.z - thumbTip.z, 2)
+            );
+
+            // Map pinch intensity to matrix expansion scale
+            // Small distance (Pinch close) -> Explosive system expansion
+            if (distance < 0.05) {
+                targetScale = 3.5; 
+                targetColorHue = 0.0; // Red shift on pinch explosion
+            } else {
+                targetScale = 0.5 + (distance * 3.0); // Natural proportional scaling mapping
+                targetColorHue = 0.5 + (distance * 0.5);
+            }
+        }
+
+        // --- ANIMATION LOOP ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const delta = clock.getDelta();
+            const time = clock.getElapsedTime();
+
+            if (particleMaterial) {
+                particleMaterial.uniforms.u_time.value = time;
+
+                // Handle Morph Transitions Matrix Smoothstep step
+                if (particleMaterial.uniforms.u_blend.value < 1.0) {
+                    particleMaterial.uniforms.u_blend.value += mixSpeed;
+                }
+
+                // Interpolate hand tracking values smoothly to avoid structural jitters
+                particleMaterial.uniforms.u_handPos.value.x += (targetX - particleMaterial.uniforms.u_handPos.value.x) * 0.1;
+                particleMaterial.uniforms.u_handPos.value.y += (targetY - particleMaterial.uniforms.u_handPos.value.y) * 0.1;
+                
+                currentScale += (targetScale - currentScale) * 0.1;
+                particleMaterial.uniforms.u_scale.value = currentScale;
+
+                // Dynamic Base Color shifting engine
+                particleMaterial.uniforms.u_baseColor.value.setHSL(targetColorHue % 1.0, 0.9, 0.5);
+
+                // Idle rotational spin over matrix
+                particleSystem.rotation.y = time * 0.05;
+                particleSystem.rotation.x = time * 0.02;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // --- INITIALIZATION ORDER ---
+        initThree();
+        initHandTracking();
+        animate();
+    </script>
+</body>
+</html>
